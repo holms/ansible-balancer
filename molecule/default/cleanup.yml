@@ -1,0 +1,8 @@
+---
+- name: Cleanup
+  hosts: "{{ lookup('ansible.builtin.env', 'MOLECULE_PLATFORM') | default('molecule', true) }}"
+  gather_facts: false
+  tasks:
+    - name: No cleanup required
+      ansible.builtin.debug:
+        msg: No cleanup required.

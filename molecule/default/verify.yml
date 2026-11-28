@@ -1,0 +1,149 @@
+---
+- name: Verify
+  hosts: "{{ lookup('ansible.builtin.env', 'MOLECULE_PLATFORM') | default('molecule', true) }}"
+  gather_facts: true
+  tasks:
+    - name: Fetch app.example.com over HTTPS
+      ansible.builtin.command:  # noqa: command-instead-of-module — curl required for --resolve/-H/-w semantics the uri module cannot express
+        cmd: curl -sk --resolve app.example.com:443:127.0.0.1 https://app.example.com/
+      register: app_https
+      changed_when: false
+      retries: 5
+      delay: 2
+      until: app_https.rc == 0
+
+    - name: Fetch manual.example.com over HTTPS
+      ansible.builtin.command:  # noqa: command-instead-of-module — curl required for --resolve/-H/-w semantics the uri module cannot express
+        cmd: curl -sk --resolve manual.example.com:443:127.0.0.1 https://manual.example.com/
+      register: manual_https
+      changed_when: false
+      retries: 5
+      delay: 2
+      until: manual_https.rc == 0
+
+    - name: Fetch plain.example.com over HTTP
+      ansible.builtin.command:  # noqa: command-instead-of-module — curl required for --resolve/-H/-w semantics the uri module cannot express
+        cmd: curl -s --resolve plain.example.com:80:127.0.0.1 http://plain.example.com/
+      register: plain_http
+      changed_when: false
+
+    - name: Check redirect status for app.example.com on port 80
+      ansible.builtin.command:  # noqa: command-instead-of-module — curl required for --resolve/-H/-w semantics the uri module cannot express
+        cmd: >-
+          curl -s -o /dev/null -w '%{http_code}' -H 'Host: app.example.com'
+          http://127.0.0.1/
+      register: redirect_code
+      changed_when: false
+
+    # The critical ordering assertion: ACME challenges are served, not
+    # redirected, or Let's Encrypt issuance would break.
+    - name: Fetch ACME challenge probe over HTTP
+      ansible.builtin.command:  # noqa: command-instead-of-module — curl required for --resolve/-H/-w semantics the uri module cannot express
+        cmd: >-
+          curl -s -H 'Host: app.example.com'
+          http://127.0.0.1/.well-known/acme-challenge/probe
+      register: acme_probe
+      changed_when: false
+
+    - name: Read rendered vhost configurations
+      ansible.builtin.slurp:
+        src: "/etc/nginx/conf.d/{{ item }}.conf"
+      register: vhost_confs
+      loop:
+        - app.example.com
+        - ws.example.com
+        - manual.example.com
+        - plain.example.com
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Verify end-to-end proxying
+      ansible.builtin.assert:
+        that:
+          - app_https.stdout is search('backend[12]')
+          - manual_https.stdout is search('backend1')
+          - plain_http.stdout is search('backend1')
+          - redirect_code.stdout == '301'
+          - acme_probe.stdout is search('acme-probe')
+        fail_msg: >-
+          End-to-end proxying failed: app={{ app_https.stdout }}
+          manual={{ manual_https.stdout }} plain={{ plain_http.stdout }}
+          redirect={{ redirect_code.stdout }} acme={{ acme_probe.stdout }}
+
+    - name: Verify websocket and TLS hardening configuration
+      ansible.builtin.assert:
+        that:
+          - vhost_confs.results[1].content | b64decode is search('proxy_set_header Upgrade \\$http_upgrade;')
+          - vhost_confs.results[1].content | b64decode is search('proxy_set_header Connection "upgrade";')
+          - vhost_confs.results[0].content | b64decode is search('ssl_protocols TLSv1\\.2 TLSv1\\.3;')
+          - vhost_confs.results[0].content | b64decode is search('listen 443 ssl http2;')
+          - vhost_confs.results[0].content | b64decode is search('least_conn;')
+          - vhost_confs.results[0].content | b64decode is search('ssl_certificate /etc/letsencrypt/live/app\\.example\\.com/fullchain\\.pem;')
+          - vhost_confs.results[2].content | b64decode is search('ssl_certificate /etc/ssl-mock/manual\\.crt;')
+          - vhost_confs.results[3].content | b64decode is not search('ssl_certificate')
+          - vhost_confs.results[3].content | b64decode is not search('return 301')
+          - vhost_confs.results[0].content | b64decode is not search('Strict-Transport-Security')
+        fail_msg: "Rendered configuration is wrong:\n{{ vhost_confs.results[0].content | b64decode }}"
+
+    # Do not execute certbot here: the geerlingguy Debian images carry a
+    # pip-installed cryptography package that shadows the distro pyOpenSSL
+    # ABI and makes `certbot --version` fail even though the distro package
+    # is correctly installed. Issuance is never needed in these tests.
+    - name: Verify certbot is installed
+      ansible.builtin.stat:
+        path: /usr/bin/certbot
+      register: certbot_binary
+
+    - name: Verify certbot binary
+      ansible.builtin.assert:
+        that:
+          - certbot_binary.stat.exists
+          - certbot_binary.stat.executable
+
+    - name: Verify deploy hook is installed and executable
+      ansible.builtin.stat:
+        path: /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
+      register: deploy_hook
+
+    - name: Verify deploy hook
+      ansible.builtin.assert:
+        that:
+          - deploy_hook.stat.exists
+          - deploy_hook.stat.executable
+
+    - name: Check for certbot cron fallback
+      ansible.builtin.stat:
+        path: /etc/cron.d/certbot
+      register: certbot_cron
+
+    - name: Gather service facts
+      ansible.builtin.service_facts:
+
+    - name: Check enabled certbot renewal timers
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - /etc/systemd/system/timers.target.wants/certbot.timer
+        - /etc/systemd/system/timers.target.wants/certbot-renew.timer
+      register: renewal_timer_stats
+
+    # Debian/Ubuntu ship certbot.timer, the RHEL family ships
+    # certbot-renew.timer; both are enabled into timers.target by their
+    # packages and re-enabled by the role. A cron job is the fallback.
+    - name: Verify certificate renewal is scheduled
+      ansible.builtin.assert:
+        that:
+          - >-
+            renewal_timer_stats.results | selectattr('stat.exists') | list | length > 0
+            or certbot_cron.stat.exists
+        fail_msg: >-
+          No certbot renewal mechanism found: timer_stats={{
+            renewal_timer_stats.results | map(attribute='stat') | list }}
+          cron={{ certbot_cron.stat.exists }}
+
+    - name: Verify nginx service is enabled and running
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.services['nginx.service']['status'] == 'enabled'
+          - ansible_facts.services['nginx.service']['state'] == 'running'
+        fail_msg: "nginx service state: {{ ansible_facts.services.get('nginx.service', {}) }}"

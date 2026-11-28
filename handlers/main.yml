@@ -1,6 +1,8 @@
 ---
-- name: restart nginx
-  service:
+# Handlers only ever fire after `nginx -t` has validated the on-disk
+# configuration and while nginx is already running (the role starts it
+# before flushing), so a plain reload is always safe here.
+- name: Reload nginx
+  ansible.builtin.service:
     name: nginx
-    state: restarted
-    enabled: yes
+    state: reloaded

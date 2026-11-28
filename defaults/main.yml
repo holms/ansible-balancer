@@ -1,9 +1,25 @@
 ---
-balancer_vhosts:
-    - { name: "example1",  upstreams: ['myserver1.com', 'myserver2.com' ] }
-    - { name: "example2",  upstreams: ['myserver1.com', 'myserver2.com' ] }
-balancer_ssl_key: ""
-balancer_ssl_crt: ""
-balancer_ssl_pem: ""
-balancer_ssl_trusted_crt: ""
-balancer_ssl_trusted_key: ""
+# Virtual hosts to reverse-proxy. Example:
+#   - name: app.example.com
+#     upstreams: ["10.0.0.1:8000", "10.0.0.2"]   # default port 80
+#     cert: letsencrypt                           # letsencrypt | manual | none
+#     ssl_crt: /path/to/cert.pem                  # required when cert=manual
+#     ssl_key: /path/to/key.pem                   # required when cert=manual
+#     method: least_conn                          # least_conn | round_robin | ip_hash
+#     websocket: false
+#     extra_directives: []                        # raw lines in the proxying server block
+balancer_vhosts: []
+
+# Required when any vhost uses cert=letsencrypt.
+balancer_letsencrypt_email: ""
+
+# Issue against the Let's Encrypt staging CA instead of production.
+# Use for end-to-end testing to avoid production rate limits.
+balancer_letsencrypt_staging: false
+
+# Add a Strict-Transport-Security header to TLS server blocks.
+balancer_hsts: false
+
+# Directory certbot writes ACME challenges to; the port-80 vhost of every
+# cert=letsencrypt host serves /.well-known/acme-challenge/ from here.
+balancer_acme_webroot: /var/lib/acme

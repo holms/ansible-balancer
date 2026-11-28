@@ -1,19 +1,38 @@
 ---
-- name: Remove default config
-  file:
-    path: /etc/nginx/sites-enabled/default
-    state: absent
+# Included twice by main.yml: once before certificate issuance (missing
+# certificates render no TLS server block, so nginx can start) and once
+# after (TLS blocks appear for certificates that now exist).
+- name: Check whether Let's Encrypt certificates exist
+  ansible.builtin.stat:
+    path: "/etc/letsencrypt/live/{{ item.name }}/fullchain.pem"
+  loop: "{{ balancer_le_vhosts }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: balancer_cert_stats
 
-- name: Copy vhosts to place
-  template:
-    src: vhosts.j2
-    dest: "/etc/nginx/sites-enabled/{{ item.name }}.conf"
-  with_items: balancer_vhosts
-  notify: restart nginx
+- name: Build certificate existence map
+  ansible.builtin.set_fact:
+    balancer_cert_exists: >-
+      {{ dict(
+           balancer_cert_stats.results | map(attribute='item') | map(attribute='name')
+           | zip(balancer_cert_stats.results | map(attribute='stat') | map(attribute='exists'))
+         ) }}
 
-- name: Enable init.d
-  service:
-    name: nginx
-    state: started
-    enabled: yes
+- name: Render vhost configurations
+  ansible.builtin.template:
+    src: vhost.conf.j2
+    dest: "/etc/nginx/conf.d/{{ item.name }}.conf"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ balancer_vhosts }}"
+  loop_control:
+    label: "{{ item.name }}"
+  notify: Reload nginx
 
+# A broken configuration fails the run here, before the running nginx
+# is ever asked to reload it.
+- name: Validate nginx configuration
+  ansible.builtin.command:
+    cmd: nginx -t
+  changed_when: false

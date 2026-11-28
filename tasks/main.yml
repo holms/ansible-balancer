@@ -1,3 +1,173 @@
 ---
-- include: install.yml
-- include: configure.yml
+- name: Validate vhost entries
+  ansible.builtin.assert:
+    that:
+      - item.name is defined
+      - item.name is match('^[a-zA-Z0-9_.-]+$')
+      - item.upstreams is defined
+      - item.upstreams is iterable
+      - item.upstreams is not string
+      - item.upstreams | length > 0
+      - item.cert | default('letsencrypt') in ['letsencrypt', 'manual', 'none']
+      - item.method | default('least_conn') in ['least_conn', 'round_robin', 'ip_hash']
+      - (item.cert | default('letsencrypt')) != 'manual' or
+        (item.ssl_crt is defined and item.ssl_key is defined)
+    fail_msg: >-
+      Invalid balancer_vhosts entry {{ item }}: name is required and may only
+      contain letters, digits, dot, dash and underscore; upstreams must be a
+      non-empty list; cert must be letsencrypt, manual or none; method must
+      be least_conn, round_robin or ip_hash; ssl_crt and ssl_key are required
+      when cert is manual.
+  loop: "{{ balancer_vhosts }}"
+  loop_control:
+    label: "{{ item.name | default('UNNAMED') }}"
+  when: balancer_vhosts | length > 0
+
+# cert defaults to letsencrypt, so vhosts without a cert key count too.
+- name: Identify Let's Encrypt vhosts
+  ansible.builtin.set_fact:
+    balancer_le_vhosts: >-
+      {{ balancer_vhosts | selectattr('cert', 'undefined') | list
+         + balancer_vhosts | selectattr('cert', 'equalto', 'letsencrypt') | list }}
+
+- name: Require an email address for Let's Encrypt
+  ansible.builtin.assert:
+    that:
+      - balancer_letsencrypt_email | length > 0
+    fail_msg: >-
+      balancer_letsencrypt_email must be set when any vhost uses
+      cert=letsencrypt; Let's Encrypt requires a contact address.
+  when: balancer_le_vhosts | length > 0
+
+- name: Update apt cache if needed
+  ansible.builtin.apt:
+    update_cache: true
+    cache_valid_time: 3600
+  when: ansible_facts['os_family'] == 'Debian'
+
+# certbot lives in EPEL on the Enterprise Linux family; Fedora ships it
+# in its native repositories.
+- name: Install EPEL repository for certbot
+  ansible.builtin.dnf:
+    name: epel-release
+    state: present
+  when:
+    - balancer_le_vhosts | length > 0
+    - ansible_facts['os_family'] == 'RedHat'
+    - ansible_facts['distribution'] != 'Fedora'
+
+- name: Install nginx
+  ansible.builtin.package:
+    name: nginx
+    state: present
+
+- name: Install certbot
+  ansible.builtin.package:
+    name: certbot
+    state: present
+  when: balancer_le_vhosts | length > 0
+
+# The stock nginx.conf is left untouched everywhere: vhosts render into
+# conf.d, which every distro's nginx.conf already includes. Only the
+# Debian-family default site is removed, since it is an extra enabled
+# server block rather than part of nginx.conf.
+- name: Remove default nginx site
+  ansible.builtin.file:
+    path: /etc/nginx/sites-enabled/default
+    state: absent
+  when: ansible_facts['os_family'] == 'Debian'
+  notify: Reload nginx
+
+- name: Create ACME webroot
+  ansible.builtin.file:
+    path: "{{ balancer_acme_webroot }}/.well-known/acme-challenge"
+    state: directory
+    mode: "0755"
+  when: balancer_le_vhosts | length > 0
+
+- name: Create certbot deploy-hook directory
+  ansible.builtin.file:
+    path: /etc/letsencrypt/renewal-hooks/deploy
+    state: directory
+    mode: "0755"
+  when: balancer_le_vhosts | length > 0
+
+- name: Deploy nginx reload hook for certificate renewals
+  ansible.builtin.copy:
+    dest: /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
+    content: |
+      #!/bin/sh
+      # Deployed by the holms.balancer Ansible role: reload nginx so that
+      # renewed certificates are picked up.
+      systemctl reload nginx 2>/dev/null || nginx -s reload
+    mode: "0755"
+  when: balancer_le_vhosts | length > 0
+
+# service_facts deliberately enumerates only --type service, so renewal
+# timers are found by their unit-file paths instead.
+- name: Locate certbot renewal timer units
+  ansible.builtin.stat:
+    path: "{{ item.path }}"
+  loop:
+    - { unit: certbot.timer, path: /usr/lib/systemd/system/certbot.timer }
+    - { unit: certbot.timer, path: /lib/systemd/system/certbot.timer }
+    - { unit: certbot-renew.timer, path: /usr/lib/systemd/system/certbot-renew.timer }
+    - { unit: certbot-renew.timer, path: /lib/systemd/system/certbot-renew.timer }
+  loop_control:
+    label: "{{ item.path }}"
+  register: balancer_certbot_timer_stats
+  when: balancer_le_vhosts | length > 0
+
+# Distro certbot packages schedule renewals either through a systemd
+# timer (certbot.timer or certbot-renew.timer) or a cron job that needs
+# no enabling. Enable whichever timer the package shipped.
+- name: Enable certbot renewal timers
+  ansible.builtin.service:
+    name: "{{ item }}"
+    state: started
+    enabled: true
+  loop: >-
+    {{ balancer_certbot_timer_stats.results | default([])
+       | selectattr('stat.exists') | map(attribute='item') | map(attribute='unit')
+       | unique | list }}
+  loop_control:
+    label: "{{ item }}"
+  when: balancer_le_vhosts | length > 0
+
+# First pass: missing certificates render no TLS server block, so nginx
+# can start and serve the ACME webroot before any certificate exists.
+- name: Apply configuration without not-yet-issued TLS blocks
+  ansible.builtin.include_tasks: configure.yml
+
+- name: Enable and start nginx
+  ansible.builtin.service:
+    name: nginx
+    state: started
+    enabled: true
+
+# Flush pending reloads so nginx serves the ACME challenge locations
+# before certbot runs.
+- name: Apply first-pass configuration
+  ansible.builtin.meta: flush_handlers
+
+# webroot authentication only: certbot must never edit the nginx
+# configuration this role manages (no --nginx installer).
+- name: Issue missing Let's Encrypt certificates
+  ansible.builtin.command:
+    cmd: >-
+      certbot certonly --webroot --webroot-path {{ balancer_acme_webroot }}
+      -d {{ item.name }} --agree-tos --email {{ balancer_letsencrypt_email }}
+      --non-interactive --keep-until-expiring{{ ' --staging' if balancer_letsencrypt_staging | bool else '' }}
+  loop: "{{ balancer_le_vhosts }}"
+  loop_control:
+    label: "{{ item.name }}"
+  # Only runs when the certificate is missing, in which case issuance is
+  # always a change.
+  changed_when: true
+  when: not balancer_cert_exists.get(item.name, false)
+
+# Second pass: certificates issued above now exist, so their TLS server
+# blocks render. Nothing changes on later runs, keeping the role
+# idempotent.
+- name: Apply final configuration including TLS blocks
+  ansible.builtin.include_tasks: configure.yml

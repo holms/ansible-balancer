@@ -1,18 +1,30 @@
 ---
 galaxy_info:
-    author: Roman Gorodeckij
-    description: Ansible role of nginx load balancere
-    license: MIT
-    min_ansible_version: 1.6
-    platforms:
-        - name: Ubuntu
-          versions:
-              - all
-        - name: Debian
-          versions:
-              - all
-    categories:
-        - networking
-
+  role_name: balancer
+  namespace: holms
+  author: Roman Gorodeckij
+  description: SSL-terminating nginx reverse proxy with Let's Encrypt
+  license: MIT
+  min_ansible_version: "2.16"
+  platforms:
+    - name: EL
+      versions:
+        - "9"
+        - "10"
+    - name: Ubuntu
+      versions:
+        - noble
+    - name: Debian
+      versions:
+        - bookworm
+        - trixie
+    - name: Fedora
+      versions:
+        - "42"
+  galaxy_tags:
+    - networking
+    - nginx
+    - proxy
+    - letsencrypt
+    - ssl
 dependencies: []
-

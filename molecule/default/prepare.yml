@@ -1,0 +1,118 @@
+---
+- name: Prepare
+  hosts: "{{ lookup('ansible.builtin.env', 'MOLECULE_PLATFORM') | default('molecule', true) }}"
+  gather_facts: true
+  tasks:
+    - name: Update apt cache
+      ansible.builtin.apt:
+        update_cache: true
+      when: ansible_facts['os_family'] == 'Debian'
+
+    # command -v is intentionally used here: curl-minimal on the RHEL
+    # family provides /usr/bin/curl but conflicts with the full curl package,
+    # so package ownership is not a safe test for whether installation is
+    # needed.
+    - name: Check test dependency commands
+      # noqa: command-instead-of-shell — command -v is a shell builtin.
+      ansible.builtin.shell: command -v {{ item }}
+      register: balancer_prepare_dep_checks
+      failed_when: false
+      changed_when: false
+      loop:
+        - openssl
+        - python3
+        - curl
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Install missing test dependencies
+      ansible.builtin.package:
+        name: "{{ item.item }}"
+        state: present
+      loop: "{{ balancer_prepare_dep_checks.results | selectattr('rc') | list }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Create backend directories
+      ansible.builtin.file:
+        path: "/tmp/{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - b1
+        - b2
+
+    - name: Create backend content
+      ansible.builtin.copy:
+        dest: "/tmp/{{ item.dir }}/index.html"
+        content: "{{ item.content }}\n"
+        mode: "0644"
+      loop:
+        - { dir: b1, content: backend1 }
+        - { dir: b2, content: backend2 }
+
+    # Ansible's shell module runs commands from a temporary script file, so
+    # the pgrep pattern cannot match the wrapping shell's own cmdline. All
+    # file descriptors of the daemons are redirected so the task does not
+    # hang waiting on inherited pipes.
+    - name: Start mock backends
+      ansible.builtin.shell: |
+        started=0
+        for spec in "8001 b1" "8002 b2"; do
+          port="${spec%% *}"; dir="${spec##* }"
+          if ! pgrep -f "http.server ${port}" >/dev/null 2>&1; then
+            setsid nohup python3 -m http.server "${port}" --directory "/tmp/${dir}" >/dev/null 2>&1 </dev/null &
+            started=1
+          fi
+        done
+        echo "started=${started}"
+      register: backends
+      changed_when: "'started=1' in backends.stdout"
+
+    - name: Wait for backends to answer
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ item }}/"
+        method: GET
+      loop:
+        - 8001
+        - 8002
+      register: backend_probe
+      retries: 10
+      delay: 1
+      until: backend_probe.status == 200
+
+    - name: Create mock certificate directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - /etc/letsencrypt/live/app.example.com
+        - /etc/letsencrypt/live/ws.example.com
+        - /etc/ssl-mock
+
+    # The role treats these pre-existing certificates as already issued, so
+    # certbot is never invoked during converge.
+    - name: Generate self-signed mock certificates
+      ansible.builtin.command:
+        cmd: >-
+          openssl req -x509 -nodes -newkey rsa:2048 -days 365
+          -subj /CN={{ item.cn }}
+          -keyout {{ item.key }} -out {{ item.crt }}
+        creates: "{{ item.crt }}"
+      loop:
+        - { cn: app.example.com, crt: /etc/letsencrypt/live/app.example.com/fullchain.pem, key: /etc/letsencrypt/live/app.example.com/privkey.pem }
+        - { cn: ws.example.com, crt: /etc/letsencrypt/live/ws.example.com/fullchain.pem, key: /etc/letsencrypt/live/ws.example.com/privkey.pem }
+        - { cn: manual.example.com, crt: /etc/ssl-mock/manual.crt, key: /etc/ssl-mock/manual.key }
+
+    - name: Create ACME probe directory
+      ansible.builtin.file:
+        path: /var/lib/acme/.well-known/acme-challenge
+        state: directory
+        mode: "0755"
+
+    - name: Plant ACME challenge probe
+      ansible.builtin.copy:
+        dest: /var/lib/acme/.well-known/acme-challenge/probe
+        content: "acme-probe\n"
+        mode: "0644"
