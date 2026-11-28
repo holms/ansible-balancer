@@ -47,7 +47,7 @@ Each entry in `balancer_vhosts`:
 |---|---|---|---|
 | `name` | yes | — | Server name; also names the upstream block and the config file. Letters, digits, dot, dash, underscore. Must be unique across the list. |
 | `upstreams` | yes | — | List of backends as `host` or `host:port` (IPv6 as `[::1]:port`). Port defaults to 80. |
-| `aliases` | no | `[]` | Additional server names. They join the `server_name` and, for `letsencrypt`, the certificate's SANs — see below. |
+| `aliases` | no | `[]` | Additional server names. They join the `server_name` and, for `letsencrypt`, the certificate's SANs — see below. Every server name must be unique across all vhosts, because nginx resolves collisions by shadowing all but one of them silently. |
 | `cert` | no | `letsencrypt` | `letsencrypt`, `manual` or `none` — see below. |
 | `ssl_crt` | yes* | — | Certificate path *on the target host*. *Required when `cert` is `manual`. |
 | `ssl_key` | yes* | — | Key path *on the target host*. *Required when `cert` is `manual`. |

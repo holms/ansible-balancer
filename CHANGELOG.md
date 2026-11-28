@@ -40,8 +40,10 @@
   used for issuance.
 - Input hardening: upstream entries are validated against
   `host[:port]`/`[v6]:port` shapes, aliases against the server-name
-  alphabet, and vhost names must be unique. certbot is invoked in argv
-  form.
+  alphabet, and vhost names must be unique. Server names must be unique
+  across all vhosts' names and aliases — nginx resolves such collisions
+  silently, shadowing all but one of the blocks. certbot is invoked in
+  argv form.
 - Molecule now exercises real issuance end to end through a fake certbot
   shim that validates the ACME plumbing over HTTP before materializing
   self-signed certificates: the bootstrap path (certificate issued

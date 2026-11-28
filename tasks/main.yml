@@ -39,6 +39,38 @@
       the configuration file, so duplicates render conflicting files.
   when: balancer_vhosts | length > 0
 
+# nginx resolves duplicate server names silently (first match wins, the
+# rest are shadowed), so any repeated server name — across vhosts or
+# within one vhost's own name+aliases — is a hard error rather than a
+# surprise at runtime.
+- name: Initialise server name collision check
+  ansible.builtin.set_fact:
+    balancer_all_server_names: []
+
+- name: Collect all server names
+  ansible.builtin.set_fact:
+    balancer_all_server_names: >-
+      {{ balancer_all_server_names
+         + (([item.name] + (item.aliases | default([]))) | list) }}
+  loop: "{{ balancer_vhosts }}"
+  loop_control:
+    label: "{{ item.name | default('UNNAMED') }}"
+  when: balancer_vhosts | length > 0
+
+- name: Validate server names are unique across vhosts
+  ansible.builtin.assert:
+    that:
+      - balancer_all_server_names | length == balancer_all_server_names | unique | length
+    fail_msg: >-
+      Duplicate server names in balancer_vhosts: every server name must
+      be written exactly once across all vhosts' names and aliases, or
+      nginx silently shadows all but one of the colliding server blocks.
+      Claimed names per vhost:
+      {% for vhost in balancer_vhosts %}
+      {{ vhost.name }} -> {{ ([vhost.name] + (vhost.aliases | default([]))) | join(', ') }}
+      {% endfor %}
+  when: balancer_vhosts | length > 0
+
 # cert defaults to letsencrypt, so vhosts without a cert key count too.
 # selectattr('cert', 'equalto', ...) would raise on attributeless items
 # in ansible-core 2.22 strict templating, hence the accumulate loop. The
@@ -319,9 +351,12 @@
 
 - name: Collect failed certificate issuances
   ansible.builtin.set_fact:
+    # select('failed') and not selectattr('failed'): ansible's failed
+    # test uses .get(), while selectattr raises on skipped results,
+    # which lack the failed key before ansible-core 2.17.
     balancer_failed_issuances: >-
       {{ balancer_issuance.results | default([])
-         | selectattr('failed') | map(attribute='item') | map(attribute='name') | list }}
+         | select('failed') | map(attribute='item') | map(attribute='name') | list }}
 
 # Second pass: certificates issued above now exist, so their TLS server
 # blocks render. Nothing changes on later runs, keeping the role

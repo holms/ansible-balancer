@@ -374,3 +374,31 @@
         fail_msg: >-
           Failure resilience wrong: broken={{ broken_probe.stdout }}
           app={{ app_https_after.stdout }}
+
+# Server names colliding across vhosts (here an alias of one vhost equals
+# another vhost's primary name) must be rejected up front: nginx resolves
+# the conflict silently, shadowing all but one of the blocks. Validation
+# fails before anything on the host changes.
+- name: Verify duplicate server names are rejected
+  hosts: "{{ lookup('ansible.builtin.env', 'MOLECULE_PLATFORM') | default('molecule', true) }}"
+  gather_facts: true
+  tasks:
+    - name: Run the role with colliding server names
+      block:
+        - name: Apply ansible-balancer role
+          ansible.builtin.include_role:
+            name: "{{ lookup('env', 'MOLECULE_PROJECT_DIRECTORY') }}"
+          vars:
+            balancer_vhosts:
+              - { name: app.example.com, upstreams: ["127.0.0.1:8001"], cert: none }
+              - { name: other.example.com, upstreams: ["127.0.0.1:8001"], cert: none, aliases: ["app.example.com"] }
+
+        - name: Fail if the role unexpectedly succeeded
+          ansible.builtin.fail:
+            msg: The role run succeeded although two vhosts claim app.example.com.
+      rescue:
+        - name: Verify the failure is the duplicate server name validation
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_result.msg is search('Duplicate server names')
+            fail_msg: "Unexpected failure instead of the validation error: {{ ansible_failed_result.msg }}"
