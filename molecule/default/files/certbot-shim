@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""
+Fake certbot for the holms.balancer test suites (molecule and VM). It
+emulates the exact slice of the certbot CLI contract the role uses:
+
+    certonly --webroot --webroot-path X -d D1 [-d D2 ...] --email E
+             --non-interactive --keep-until-expiring [--staging] [--expand]
+
+Unlike a pre-seeded certificate it proves the ACME plumbing end-to-end:
+a token is written into the webroot and must come back through nginx on
+port 80 for the first domain before any certificate is materialized.
+The "certificate" is a self-signed one whose SANs cover every -d domain,
+written to the real Let's Encrypt live paths so the role cannot tell the
+difference. Its subject carries O=certbot-shim so tests can distinguish
+shim-issued certificates from pre-seeded ones. Any domain containing
+"broken" fails issuance on purpose, to exercise the role's
+issuance-failure handling.
+"""
+import argparse
+import os
+import subprocess
+import sys
+
+
+def fail(message):
+    print("certbot-shim: error: " + message, file=sys.stderr)
+    sys.exit(1)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("command", nargs="?", default="")
+    parser.add_argument("--webroot-path")
+    parser.add_argument("-d", "--domain", action="append", dest="domains", default=[])
+    parser.add_argument("--email")
+    # Accepted and ignored: the role passes them, they change nothing here.
+    parser.add_argument("--agree-tos", action="store_true")
+    parser.add_argument("--non-interactive", action="store_true")
+    parser.add_argument("--keep-until-expiring", action="store_true")
+    parser.add_argument("--staging", action="store_true")
+    parser.add_argument("--expand", action="store_true")
+    parser.add_argument("--webroot", action="store_true")
+    args, _unknown = parser.parse_known_args()
+
+    if args.command != "certonly":
+        fail("unsupported command %r (only 'certonly' is emulated)" % args.command)
+    if not args.domains:
+        fail("no -d domains given")
+    if not args.webroot_path:
+        fail("no --webroot-path given")
+
+    primary = args.domains[0]
+
+    # Negative-test hook: pretend validation failed for these domains.
+    if any("broken" in domain for domain in args.domains):
+        fail("challenges failed for domains: " + ", ".join(args.domains))
+
+    # 1. Write the ACME challenge token into the webroot.
+    token_dir = os.path.join(args.webroot_path, ".well-known", "acme-challenge")
+    os.makedirs(token_dir, exist_ok=True)
+    with open(os.path.join(token_dir, "shim-token"), "w") as handle:
+        handle.write("shim-ok")
+
+    # 2. Prove nginx serves the token over HTTP for the first domain,
+    #    exactly like the Let's Encrypt validation server would.
+    probe = subprocess.run(
+        [
+            "curl", "-s", "-H", "Host: " + primary,
+            "http://127.0.0.1/.well-known/acme-challenge/shim-token",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if probe.stdout.strip() != "shim-ok":
+        fail(
+            "ACME token not served by nginx for %s (rc=%d, body=%r): the "
+            "webroot plumbing is broken" % (primary, probe.returncode, probe.stdout)
+        )
+
+    # 3. Issue: a self-signed certificate whose SANs cover every domain,
+    #    at the real Let's Encrypt live paths.
+    live_dir = os.path.join("/etc/letsencrypt/live", primary)
+    os.makedirs(live_dir, exist_ok=True)
+    sans = ",".join("DNS:" + domain for domain in args.domains)
+    result = subprocess.run(
+        [
+            "openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048",
+            "-days", "365",
+            "-subj", "/O=certbot-shim/CN=" + primary,
+            "-addext", "subjectAltName=" + sans,
+            "-keyout", os.path.join(live_dir, "privkey.pem"),
+            "-out", os.path.join(live_dir, "fullchain.pem"),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        fail("openssl certificate generation failed: " + result.stderr)
+
+    # 4. Report like certbot does.
+    print("Successfully received certificate.")
+    print("Certificate is saved at: %s" % os.path.join(live_dir, "fullchain.pem"))
+    print("Key is saved at:         %s" % os.path.join(live_dir, "privkey.pem"))
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()

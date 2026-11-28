@@ -1,0 +1,24 @@
+# holms.balancer managed
+
+# Catch-all default server: requests whose Host matches no vhost get no
+# response at all (444) instead of falling through to whichever server
+# block nginx would otherwise pick as the implicit default.
+server {
+    listen 80 default_server;
+{% if balancer_ipv6 | bool %}
+    listen [::]:80 default_server;
+{% endif %}
+    server_name _;
+    return 444;
+}
+
+# ssl_reject_handshake (nginx 1.19.4+) aborts the TLS handshake when the
+# SNI matches no vhost, so no certificate is ever served for unknown names.
+server {
+    listen 443 ssl default_server;
+{% if balancer_ipv6 | bool %}
+    listen [::]:443 ssl default_server;
+{% endif %}
+    server_name _;
+    ssl_reject_handshake on;
+}

@@ -33,6 +33,20 @@
       loop_control:
         label: "{{ item.item }}"
 
+    # The shim emulates certbot for the exact invocation the role makes;
+    # balancer_certbot_command in group_vars points the role at it.
+    - name: Create certbot shim directory
+      ansible.builtin.file:
+        path: /opt/certbot-shim
+        state: directory
+        mode: "0755"
+
+    - name: Deploy fake certbot shim
+      ansible.builtin.copy:
+        src: files/certbot-shim
+        dest: /opt/certbot-shim/certbot
+        mode: "0755"
+
     - name: Create backend directories
       ansible.builtin.file:
         path: "/tmp/{{ item }}"
@@ -81,6 +95,10 @@
       delay: 1
       until: backend_probe.status == 200
 
+    # new.example.com deliberately gets no certificate directory at all:
+    # the shim must issue it during converge, exercising the bootstrap
+    # path. grow.example.com is seeded without its alias SAN so the role
+    # must reissue with --expand.
     - name: Create mock certificate directories
       ansible.builtin.file:
         path: "{{ item }}"
@@ -89,21 +107,70 @@
       loop:
         - /etc/letsencrypt/live/app.example.com
         - /etc/letsencrypt/live/ws.example.com
+        - /etc/letsencrypt/live/grow.example.com
         - /etc/ssl-mock
 
-    # The role treats these pre-existing certificates as already issued, so
-    # certbot is never invoked during converge.
+    # The role treats the app and ws certificates as already issued and
+    # covering (SANs match name + aliases), so the shim is never invoked
+    # for them. grow covers only the bare name and must be reissued.
     - name: Generate self-signed mock certificates
       ansible.builtin.command:
         cmd: >-
           openssl req -x509 -nodes -newkey rsa:2048 -days 365
           -subj /CN={{ item.cn }}
+          {% if item.san is defined %}-addext subjectAltName={{ item.san }}{% endif %}
           -keyout {{ item.key }} -out {{ item.crt }}
         creates: "{{ item.crt }}"
       loop:
-        - { cn: app.example.com, crt: /etc/letsencrypt/live/app.example.com/fullchain.pem, key: /etc/letsencrypt/live/app.example.com/privkey.pem }
-        - { cn: ws.example.com, crt: /etc/letsencrypt/live/ws.example.com/fullchain.pem, key: /etc/letsencrypt/live/ws.example.com/privkey.pem }
-        - { cn: manual.example.com, crt: /etc/ssl-mock/manual.crt, key: /etc/ssl-mock/manual.key }
+        - cn: app.example.com
+          san: "DNS:app.example.com,DNS:www.app.example.com"
+          crt: /etc/letsencrypt/live/app.example.com/fullchain.pem
+          key: /etc/letsencrypt/live/app.example.com/privkey.pem
+        - cn: ws.example.com
+          san: "DNS:ws.example.com"
+          crt: /etc/letsencrypt/live/ws.example.com/fullchain.pem
+          key: /etc/letsencrypt/live/ws.example.com/privkey.pem
+        - cn: grow.example.com
+          san: "DNS:grow.example.com"
+          crt: /etc/letsencrypt/live/grow.example.com/fullchain.pem
+          key: /etc/letsencrypt/live/grow.example.com/privkey.pem
+        - cn: manual.example.com
+          crt: /etc/ssl-mock/manual.crt
+          key: /etc/ssl-mock/manual.key
+
+    # stale.example.com.conf carries the role's marker line but matches no
+    # active vhost, so converge must delete it; foreign.conf does not
+    # carry the marker and must survive untouched. nginx is not installed
+    # yet at prepare time, so conf.d is created by hand.
+    - name: Create nginx conf.d directory
+      ansible.builtin.file:
+        path: /etc/nginx/conf.d
+        state: directory
+        mode: "0755"
+
+    - name: Plant stale role-managed vhost file
+      ansible.builtin.copy:
+        dest: /etc/nginx/conf.d/stale.example.com.conf
+        content: |
+          # holms.balancer managed
+          server {
+              listen 8080;
+              server_name stale.example.com;
+              return 410;
+          }
+        mode: "0644"
+
+    - name: Plant foreign unmanaged configuration file
+      ansible.builtin.copy:
+        dest: /etc/nginx/conf.d/foreign.conf
+        content: |
+          # A configuration owned by another tool; no holms.balancer marker.
+          server {
+              listen 8081;
+              server_name foreign.example.com;
+              return 204;
+          }
+        mode: "0644"
 
     - name: Create ACME probe directory
       ansible.builtin.file:

@@ -1,6 +1,9 @@
 {% set cert_mode = item.cert | default('letsencrypt') %}
 {% set tls_active = cert_mode == 'manual' or (cert_mode == 'letsencrypt' and balancer_cert_exists.get(item.name, false)) %}
-# {{ ansible_managed }}
+{% set server_names = [item.name] + (item.aliases | default([])) %}
+{% set keepalive_on = balancer_upstream_keepalive | int > 0 %}
+{% set ws = item.websocket | default(false) | bool %}
+# holms.balancer managed
 
 upstream {{ item.name }} {
 {% if item.method | default('least_conn') == 'least_conn' %}
@@ -11,11 +14,17 @@ upstream {{ item.name }} {
 {% for upstream in item.upstreams %}
     server {{ upstream if ':' in upstream else upstream ~ ':80' }};
 {% endfor %}
+{% if keepalive_on %}
+    keepalive {{ balancer_upstream_keepalive }};
+{% endif %}
 }
 
 server {
     listen 80;
-    server_name {{ item.name }};
+{% if balancer_ipv6 | bool %}
+    listen [::]:80;
+{% endif %}
+    server_name {{ server_names | join(' ') }};
 {% if cert_mode == 'none' %}
 
     access_log /var/log/nginx/{{ item.name }}.access.log;
@@ -27,11 +36,16 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
-{% if item.websocket | default(false) | bool %}
+{% if ws %}
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
+        # nginx's 60s default proxy_read_timeout kills idle websockets.
+        proxy_read_timeout 3600s;
 {% else %}
+{% if keepalive_on %}
+        proxy_http_version 1.1;
+{% endif %}
         proxy_set_header Connection '';
 {% endif %}
         client_max_body_size 200M;
@@ -48,10 +62,20 @@ server {
         root {{ balancer_acme_webroot }};
     }
 {% endif %}
+{% if tls_active %}
 
     location / {
-        return 301 https://$server_name$request_uri;
+        # $host rather than $server_name, so aliased names keep their name.
+        return 301 https://$host$request_uri;
     }
+{% else %}
+
+    # No certificate yet: nothing listens on TLS, so redirecting there
+    # would strand clients; answer 503 until issuance completes instead.
+    location / {
+        return 503;
+    }
+{% endif %}
 {% endif %}
 }
 {% if tls_active %}
@@ -60,7 +84,10 @@ server {
     # Deprecated since nginx 1.25.1 in favour of `http2 on;`, but kept because
     # it is the only http2 syntax that also works on Debian 12's nginx 1.22.
     listen 443 ssl http2;
-    server_name {{ item.name }};
+{% if balancer_ipv6 | bool %}
+    listen [::]:443 ssl http2;
+{% endif %}
+    server_name {{ server_names | join(' ') }};
 
     access_log /var/log/nginx/{{ item.name }}.access.log;
     error_log /var/log/nginx/{{ item.name }}.error.log;
@@ -86,11 +113,16 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
-{% if item.websocket | default(false) | bool %}
+{% if ws %}
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
+        # nginx's 60s default proxy_read_timeout kills idle websockets.
+        proxy_read_timeout 3600s;
 {% else %}
+{% if keepalive_on %}
+        proxy_http_version 1.1;
+{% endif %}
         proxy_set_header Connection '';
 {% endif %}
         client_max_body_size 200M;

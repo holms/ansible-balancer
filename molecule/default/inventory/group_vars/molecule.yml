@@ -1,10 +1,20 @@
 ---
 balancer_letsencrypt_email: ci@example.com
+# Point issuance at the fake certbot; the shim exercises the real ACME
+# plumbing through nginx before materializing self-signed certificates.
+balancer_certbot_command: /opt/certbot-shim/certbot
 balancer_vhosts:
-  - { name: app.example.com, upstreams: ["127.0.0.1:8001", "127.0.0.1:8002"], cert: letsencrypt }
+  # Pre-seeded certificate covering both names: no issuance expected.
+  - { name: app.example.com, upstreams: ["127.0.0.1:8001", "127.0.0.1:8002"], cert: letsencrypt, aliases: ["www.app.example.com"] }
   - { name: ws.example.com, upstreams: ["127.0.0.1:8001"], cert: letsencrypt, websocket: true }
   - { name: manual.example.com, upstreams: ["127.0.0.1:8001"], cert: manual, ssl_crt: /etc/ssl-mock/manual.crt, ssl_key: /etc/ssl-mock/manual.key }
   - { name: plain.example.com, upstreams: ["127.0.0.1:8001"], cert: none }
+  # No pre-seeded certificate: the shim must issue it during converge
+  # (cert key omitted on purpose, letsencrypt is the default).
+  - { name: new.example.com, upstreams: ["127.0.0.1:8002"] }
+  # Pre-seeded certificate covering only the bare name: the role must
+  # detect the incomplete SANs and reissue with --expand.
+  - { name: grow.example.com, upstreams: ["127.0.0.1:8001"], cert: letsencrypt, aliases: ["www.grow.example.com"] }
 
 container_privileged: true
 container_volumes:

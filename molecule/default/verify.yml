@@ -12,6 +12,12 @@
       delay: 2
       until: app_https.rc == 0
 
+    - name: Fetch www.app.example.com alias over HTTPS
+      ansible.builtin.command:  # noqa: command-instead-of-module — curl required for --resolve/-H/-w semantics the uri module cannot express
+        cmd: curl -sk --resolve www.app.example.com:443:127.0.0.1 https://www.app.example.com/
+      register: app_alias_https
+      changed_when: false
+
     - name: Fetch manual.example.com over HTTPS
       ansible.builtin.command:  # noqa: command-instead-of-module — curl required for --resolve/-H/-w semantics the uri module cannot express
         cmd: curl -sk --resolve manual.example.com:443:127.0.0.1 https://manual.example.com/
@@ -27,12 +33,37 @@
       register: plain_http
       changed_when: false
 
+    # The bootstrap path: new.example.com had no certificate before
+    # converge; the shim issued it mid-run and the second pass rendered
+    # its TLS block.
+    - name: Fetch new.example.com over HTTPS
+      ansible.builtin.command:  # noqa: command-instead-of-module — curl required for --resolve/-H/-w semantics the uri module cannot express
+        cmd: curl -sk --resolve new.example.com:443:127.0.0.1 https://new.example.com/
+      register: new_https
+      changed_when: false
+
+    - name: Fetch grow.example.com over HTTPS
+      ansible.builtin.command:  # noqa: command-instead-of-module — curl required for --resolve/-H/-w semantics the uri module cannot express
+        cmd: curl -sk --resolve grow.example.com:443:127.0.0.1 https://grow.example.com/
+      register: grow_https
+      changed_when: false
+
     - name: Check redirect status for app.example.com on port 80
       ansible.builtin.command:  # noqa: command-instead-of-module — curl required for --resolve/-H/-w semantics the uri module cannot express
         cmd: >-
           curl -s -o /dev/null -w '%{http_code}' -H 'Host: app.example.com'
           http://127.0.0.1/
       register: redirect_code
+      changed_when: false
+
+    # The redirect must preserve the aliased host name ($host), not
+    # canonicalize to the primary server_name.
+    - name: Check redirect location for the www alias on port 80
+      ansible.builtin.command:  # noqa: command-instead-of-module — curl required for --resolve/-H/-w semantics the uri module cannot express
+        cmd: >-
+          curl -s -o /dev/null -w '%{redirect_url}' -H 'Host: www.app.example.com'
+          http://127.0.0.1/
+      register: alias_redirect
       changed_when: false
 
     # The critical ordering assertion: ACME challenges are served, not
@@ -45,6 +76,28 @@
       register: acme_probe
       changed_when: false
 
+    # The shim marks its certificates with O=certbot-shim. app must NOT
+    # carry it (its pre-seeded certificate already covered every name, so
+    # no issuance may have happened); new and grow MUST carry it (fresh
+    # issuance and --expand reissuance respectively).
+    - name: Read certificate subjects
+      ansible.builtin.command:
+        cmd: openssl x509 -in /etc/letsencrypt/live/{{ item }}/fullchain.pem -noout -subject
+      register: cert_subjects
+      changed_when: false
+      loop:
+        - app.example.com
+        - new.example.com
+        - grow.example.com
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Read grow.example.com certificate SANs
+      ansible.builtin.command:
+        cmd: openssl x509 -in /etc/letsencrypt/live/grow.example.com/fullchain.pem -noout -ext subjectAltName
+      register: grow_sans
+      changed_when: false
+
     - name: Read rendered vhost configurations
       ansible.builtin.slurp:
         src: "/etc/nginx/conf.d/{{ item }}.conf"
@@ -54,41 +107,150 @@
         - ws.example.com
         - manual.example.com
         - plain.example.com
+        - new.example.com
+        - grow.example.com
       loop_control:
         label: "{{ item }}"
+
+    - name: Read catch-all configuration
+      ansible.builtin.slurp:
+        src: /etc/nginx/conf.d/00-balancer-catchall.conf
+      register: catchall_conf
 
     - name: Verify end-to-end proxying
       ansible.builtin.assert:
         that:
           - app_https.stdout is search('backend[12]')
+          - app_alias_https.stdout is search('backend[12]')
           - manual_https.stdout is search('backend1')
           - plain_http.stdout is search('backend1')
+          - new_https.stdout is search('backend2')
+          - grow_https.stdout is search('backend1')
           - redirect_code.stdout == '301'
+          - alias_redirect.stdout == 'https://www.app.example.com/'
           - acme_probe.stdout is search('acme-probe')
         fail_msg: >-
           End-to-end proxying failed: app={{ app_https.stdout }}
+          alias={{ app_alias_https.stdout }}
           manual={{ manual_https.stdout }} plain={{ plain_http.stdout }}
+          new={{ new_https.stdout }} grow={{ grow_https.stdout }}
           redirect={{ redirect_code.stdout }} acme={{ acme_probe.stdout }}
+
+    - name: Verify certificate issuance states
+      ansible.builtin.assert:
+        that:
+          # SANs complete before the run: never reissued.
+          - cert_subjects.results[0].stdout is not search('certbot-shim')
+          # Bootstrap: no certificate before the run, shim issued it.
+          - cert_subjects.results[1].stdout is search('certbot-shim')
+          # Incomplete SANs: reissued by the shim via --expand.
+          - cert_subjects.results[2].stdout is search('certbot-shim')
+          - grow_sans.stdout is search('DNS:grow.example.com')
+          - grow_sans.stdout is search('DNS:www.grow.example.com')
+        fail_msg: >-
+          Certificate states wrong: app={{ cert_subjects.results[0].stdout }}
+          new={{ cert_subjects.results[1].stdout }}
+          grow={{ cert_subjects.results[2].stdout }}
+          grow_sans={{ grow_sans.stdout }}
 
     - name: Verify websocket and TLS hardening configuration
       ansible.builtin.assert:
         that:
           - vhost_confs.results[1].content | b64decode is search('proxy_set_header Upgrade \\$http_upgrade;')
           - vhost_confs.results[1].content | b64decode is search('proxy_set_header Connection "upgrade";')
+          - vhost_confs.results[1].content | b64decode is search('proxy_read_timeout 3600s;')
           - vhost_confs.results[0].content | b64decode is search('ssl_protocols TLSv1\\.2 TLSv1\\.3;')
           - vhost_confs.results[0].content | b64decode is search('listen 443 ssl http2;')
+          - vhost_confs.results[0].content | b64decode is search('listen \\[::\\]:443 ssl http2;')
+          - vhost_confs.results[0].content | b64decode is search('listen \\[::\\]:80;')
           - vhost_confs.results[0].content | b64decode is search('least_conn;')
+          - vhost_confs.results[0].content | b64decode is search('keepalive 32;')
+          - vhost_confs.results[0].content | b64decode is search('proxy_http_version 1\\.1;')
           - vhost_confs.results[0].content | b64decode is search('ssl_certificate /etc/letsencrypt/live/app\\.example\\.com/fullchain\\.pem;')
+          - vhost_confs.results[0].content | b64decode is search('server_name app\\.example\\.com www\\.app\\.example\\.com;')
+          - vhost_confs.results[0].content | b64decode is search('return 301 https://\\$host\\$request_uri;')
+          - vhost_confs.results[0].content | b64decode is search('^# holms\\.balancer managed')
           - vhost_confs.results[2].content | b64decode is search('ssl_certificate /etc/ssl-mock/manual\\.crt;')
           - vhost_confs.results[3].content | b64decode is not search('ssl_certificate')
           - vhost_confs.results[3].content | b64decode is not search('return 301')
           - vhost_confs.results[0].content | b64decode is not search('Strict-Transport-Security')
         fail_msg: "Rendered configuration is wrong:\n{{ vhost_confs.results[0].content | b64decode }}"
 
+    - name: Verify catch-all configuration
+      ansible.builtin.assert:
+        that:
+          - catchall_conf.content | b64decode is search('^# holms\\.balancer managed')
+          - catchall_conf.content | b64decode is search('listen 80 default_server;')
+          - catchall_conf.content | b64decode is search('listen \\[::\\]:80 default_server;')
+          - catchall_conf.content | b64decode is search('listen 443 ssl default_server;')
+          - catchall_conf.content | b64decode is search('ssl_reject_handshake on;')
+          - catchall_conf.content | b64decode is search('return 444;')
+        fail_msg: "Catch-all configuration is wrong:\n{{ catchall_conf.content | b64decode }}"
+
+    # nginx 444 closes the connection without any response, so curl
+    # reports 000 with a non-zero exit code; what matters is that no
+    # backend body and no redirect come back for unmatched Host headers.
+    - name: Probe catch-all on port 80 with unknown Host
+      ansible.builtin.command:  # noqa: command-instead-of-module — curl required for --resolve/-H/-w semantics the uri module cannot express
+        cmd: >-
+          curl -s -o /dev/null -w '%{http_code}' -H 'Host: unknown.example.com'
+          http://127.0.0.1/
+      register: catchall_http_probe
+      failed_when: false
+      changed_when: false
+
+    # ssl_reject_handshake aborts the TLS handshake for unmatched SNI
+    # (here: none, since curl sends no SNI for IP literals), so the
+    # request must fail rather than fall through to a vhost backend.
+    - name: Probe catch-all on port 443 with unmatched SNI
+      ansible.builtin.command:  # noqa: command-instead-of-module — curl required for --resolve/-H/-w semantics the uri module cannot express
+        cmd: curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1/
+      register: catchall_https_probe
+      failed_when: false
+      changed_when: false
+
+    # Empirically: the 444 close gives curl rc 52 (empty reply) and the
+    # rejected handshake rc 35 (SSL connect error); both report code 000
+    # because no response is ever received. Asserting rc != 0 rather than
+    # the exact codes keeps this portable across curl versions.
+    - name: Verify catch-all behaviour
+      ansible.builtin.assert:
+        that:
+          - catchall_http_probe.stdout == '000'
+          - catchall_http_probe.rc != 0
+          - catchall_https_probe.stdout == '000'
+          - catchall_https_probe.rc != 0
+        fail_msg: >-
+          Catch-all probes wrong: http_code={{ catchall_http_probe.stdout }}
+          http_rc={{ catchall_http_probe.rc }}
+          https_code={{ catchall_https_probe.stdout }}
+          https_rc={{ catchall_https_probe.rc }}
+
+    - name: Check stale and foreign configuration files
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      register: cleanup_stats
+      loop:
+        - /etc/nginx/conf.d/stale.example.com.conf
+        - /etc/nginx/conf.d/foreign.conf
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Verify stale vhost cleanup
+      ansible.builtin.assert:
+        that:
+          # Carried the marker but matches no active vhost: deleted.
+          - not cleanup_stats.results[0].stat.exists
+          # No marker, owned by another tool: untouched.
+          - cleanup_stats.results[1].stat.exists
+        fail_msg: >-
+          Stale cleanup wrong: stale_exists={{ cleanup_stats.results[0].stat.exists }}
+          foreign_exists={{ cleanup_stats.results[1].stat.exists }}
+
     # Do not execute certbot here: the geerlingguy Debian images carry a
     # pip-installed cryptography package that shadows the distro pyOpenSSL
     # ABI and makes `certbot --version` fail even though the distro package
-    # is correctly installed. Issuance is never needed in these tests.
+    # is correctly installed. Issuance is exercised through the shim.
     - name: Verify certbot is installed
       ansible.builtin.stat:
         path: /usr/bin/certbot
@@ -147,3 +309,68 @@
           - ansible_facts.services['nginx.service']['status'] == 'enabled'
           - ansible_facts.services['nginx.service']['state'] == 'running'
         fail_msg: "nginx service state: {{ ansible_facts.services.get('nginx.service', {}) }}"
+
+# A vhost whose issuance always fails (the shim refuses domains containing
+# "broken"): the role must not die mid-run but complete both configure
+# passes, reload nginx and only then report the failure — leaving the
+# broken vhost answering 503 on port 80 and every sibling unaffected.
+- name: Verify issuance failure handling
+  hosts: "{{ lookup('ansible.builtin.env', 'MOLECULE_PLATFORM') | default('molecule', true) }}"
+  gather_facts: true
+  tasks:
+    - name: Run the role with a broken vhost
+      block:
+        - name: Apply ansible-balancer role
+          ansible.builtin.include_role:
+            name: "{{ lookup('env', 'MOLECULE_PROJECT_DIRECTORY') }}"
+          vars:
+            balancer_vhosts:
+              - { name: app.example.com, upstreams: ["127.0.0.1:8001", "127.0.0.1:8002"], cert: letsencrypt, aliases: ["www.app.example.com"] }
+              - { name: ws.example.com, upstreams: ["127.0.0.1:8001"], cert: letsencrypt, websocket: true }
+              - { name: manual.example.com, upstreams: ["127.0.0.1:8001"], cert: manual, ssl_crt: /etc/ssl-mock/manual.crt, ssl_key: /etc/ssl-mock/manual.key }
+              - { name: plain.example.com, upstreams: ["127.0.0.1:8001"], cert: none }
+              - { name: new.example.com, upstreams: ["127.0.0.1:8002"] }
+              - { name: grow.example.com, upstreams: ["127.0.0.1:8001"], cert: letsencrypt, aliases: ["www.grow.example.com"] }
+              - { name: broken-shim.example.com, upstreams: ["127.0.0.1:8001"], cert: letsencrypt }
+
+        - name: Fail if the role unexpectedly succeeded
+          ansible.builtin.fail:
+            msg: The role run succeeded although broken-shim.example.com cannot issue.
+      rescue:
+        - name: Show the captured failure
+          ansible.builtin.debug:
+            var: ansible_failed_result.msg
+
+        # The only acceptable failure is the deferred issuance report,
+        # which can only be reached past the second configure pass and
+        # the handler flush — never a mid-run certbot failure.
+        - name: Verify the failure is the deferred issuance report
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_result.msg is search('issuance failed for')
+              - ansible_failed_result.msg is search('broken-shim.example.com')
+            fail_msg: "Unexpected failure instead of the issuance report: {{ ansible_failed_result.msg }}"
+
+    - name: Probe broken vhost on port 80
+      ansible.builtin.command:  # noqa: command-instead-of-module — curl required for --resolve/-H/-w semantics the uri module cannot express
+        cmd: >-
+          curl -s -o /dev/null -w '%{http_code}' -H 'Host: broken-shim.example.com'
+          http://127.0.0.1/
+      register: broken_probe
+      changed_when: false
+
+    - name: Fetch app.example.com over HTTPS after sibling failure
+      ansible.builtin.command:  # noqa: command-instead-of-module — curl required for --resolve/-H/-w semantics the uri module cannot express
+        cmd: curl -sk --resolve app.example.com:443:127.0.0.1 https://app.example.com/
+      register: app_https_after
+      changed_when: false
+
+    - name: Verify 503 and unaffected siblings
+      ansible.builtin.assert:
+        that:
+          # No certificate means no redirect to dead TLS: 503 instead.
+          - broken_probe.stdout == '503'
+          - app_https_after.stdout is search('backend[12]')
+        fail_msg: >-
+          Failure resilience wrong: broken={{ broken_probe.stdout }}
+          app={{ app_https_after.stdout }}

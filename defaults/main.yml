@@ -2,6 +2,7 @@
 # Virtual hosts to reverse-proxy. Example:
 #   - name: app.example.com
 #     upstreams: ["10.0.0.1:8000", "10.0.0.2"]   # default port 80
+#     aliases: ["www.app.example.com"]            # extra server names / cert SANs
 #     cert: letsencrypt                           # letsencrypt | manual | none
 #     ssl_crt: /path/to/cert.pem                  # required when cert=manual
 #     ssl_key: /path/to/key.pem                   # required when cert=manual
@@ -23,3 +24,21 @@ balancer_hsts: false
 # Directory certbot writes ACME challenges to; the port-80 vhost of every
 # cert=letsencrypt host serves /.well-known/acme-challenge/ from here.
 balancer_acme_webroot: /var/lib/acme
+
+# Listen on IPv6 sockets ([::]:80/443) in addition to IPv4. Disable on
+# hosts whose kernel has IPv6 disabled, where binding [::] fails.
+balancer_ipv6: true
+
+# Keepalive connections to upstream backends, shared across worker
+# processes. 0 disables keepalive; when enabled, proxying uses HTTP/1.1
+# with the Connection header cleared, which is what makes it effective.
+balancer_upstream_keepalive: 32
+
+# Render a catch-all default server: port 80 returns 444 (connection
+# closed without a response) for unmatched Host headers and port 443
+# rejects the TLS handshake for unmatched SNI. Exactly one default_server
+# may exist per socket, so disable this if another tool defines one.
+balancer_catchall: true
+
+# The certbot executable used for issuance. Override only in tests.
+balancer_certbot_command: certbot

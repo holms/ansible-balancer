@@ -8,27 +8,53 @@
       - item.upstreams is iterable
       - item.upstreams is not string
       - item.upstreams | length > 0
+      - item.upstreams | select('match', '^([a-zA-Z0-9._-]+|\[[0-9a-fA-F:]+\])(:[0-9]{1,5})?$') | list | length == item.upstreams | length
       - item.cert | default('letsencrypt') in ['letsencrypt', 'manual', 'none']
       - item.method | default('least_conn') in ['least_conn', 'round_robin', 'ip_hash']
       - (item.cert | default('letsencrypt')) != 'manual' or
         (item.ssl_crt is defined and item.ssl_key is defined)
+      - item.aliases | default([]) is iterable
+      - item.aliases | default([]) is not string
+      - item.aliases | default([]) | select('match', '^[a-zA-Z0-9_.-]+$') | list | length == item.aliases | default([]) | length
     fail_msg: >-
       Invalid balancer_vhosts entry {{ item }}: name is required and may only
       contain letters, digits, dot, dash and underscore; upstreams must be a
-      non-empty list; cert must be letsencrypt, manual or none; method must
+      non-empty list of host or host:port entries (IPv6 addresses in
+      brackets); cert must be letsencrypt, manual or none; method must
       be least_conn, round_robin or ip_hash; ssl_crt and ssl_key are required
-      when cert is manual.
+      when cert is manual; aliases must be a list of valid server names.
   loop: "{{ balancer_vhosts }}"
   loop_control:
     label: "{{ item.name | default('UNNAMED') }}"
   when: balancer_vhosts | length > 0
 
+- name: Validate vhost names are unique
+  ansible.builtin.assert:
+    that:
+      - balancer_vhosts | map(attribute='name') | list | length == balancer_vhosts | map(attribute='name') | unique | list | length
+    fail_msg: >-
+      Duplicate vhost names in balancer_vhosts:
+      {{ balancer_vhosts | map(attribute='name') | list }}.
+      Each name also names the upstream block, the certificate lineage and
+      the configuration file, so duplicates render conflicting files.
+  when: balancer_vhosts | length > 0
+
 # cert defaults to letsencrypt, so vhosts without a cert key count too.
+# selectattr('cert', 'equalto', ...) would raise on attributeless items
+# in ansible-core 2.22 strict templating, hence the accumulate loop. The
+# empty initialisation keeps the fact defined when there are no vhosts.
+- name: Initialise Let's Encrypt vhost list
+  ansible.builtin.set_fact:
+    balancer_le_vhosts: []
+
 - name: Identify Let's Encrypt vhosts
   ansible.builtin.set_fact:
     balancer_le_vhosts: >-
-      {{ balancer_vhosts | selectattr('cert', 'undefined') | list
-         + balancer_vhosts | selectattr('cert', 'equalto', 'letsencrypt') | list }}
+      {{ balancer_le_vhosts
+         + ([item] if (item.cert | default('letsencrypt')) == 'letsencrypt' else []) }}
+  loop: "{{ balancer_vhosts }}"
+  loop_control:
+    label: "{{ item.name | default('UNNAMED') }}"
 
 - name: Require an email address for Let's Encrypt
   ansible.builtin.assert:
@@ -61,11 +87,33 @@
     name: nginx
     state: present
 
-- name: Install certbot
-  ansible.builtin.package:
-    name: certbot
+# openssl the CLI (not just the certbot dependency) inspects the SANs of
+# existing certificates to decide whether reissuance is needed. On the
+# Enterprise Linux family certbot comes from EPEL, and the Rocky/Alma
+# cloud images ship epel-release preinstalled but disabled — enablerepo
+# covers that without permanently changing the host's repo configuration.
+# Fedora has no EPEL at all and errors on the unknown repo name, so the
+# parameter is omitted there.
+- name: Install certbot and openssl
+  ansible.builtin.dnf:
+    name:
+      - certbot
+      - openssl
     state: present
-  when: balancer_le_vhosts | length > 0
+    enablerepo: "{{ omit if ansible_facts['distribution'] == 'Fedora' else 'epel' }}"
+  when:
+    - balancer_le_vhosts | length > 0
+    - ansible_facts['os_family'] == 'RedHat'
+
+- name: Install certbot and openssl
+  ansible.builtin.package:
+    name:
+      - certbot
+      - openssl
+    state: present
+  when:
+    - balancer_le_vhosts | length > 0
+    - ansible_facts['os_family'] != 'RedHat'
 
 # The stock nginx.conf is left untouched everywhere: vhosts render into
 # conf.d, which every distro's nginx.conf already includes. Only the
@@ -102,6 +150,95 @@
       systemctl reload nginx 2>/dev/null || nginx -s reload
     mode: "0755"
   when: balancer_le_vhosts | length > 0
+
+# selinuxenabled exits 0 when SELinux is enabled (enforcing or
+# permissive); every SELinux task below gates on this. In containers
+# SELinux is disabled, so all of this is skipped there.
+- name: Check whether SELinux is enabled
+  ansible.builtin.command:
+    cmd: selinuxenabled
+  register: balancer_selinuxenabled
+  failed_when: false
+  changed_when: false
+  when: ansible_facts['os_family'] == 'RedHat'
+
+- name: Build SELinux enabled flag
+  ansible.builtin.set_fact:
+    balancer_selinux_active: "{{ balancer_selinuxenabled.rc | default(1) == 0 }}"
+
+# semanage lives in policycoreutils-python-utils.
+- name: Install SELinux management tools
+  ansible.builtin.package:
+    name: policycoreutils-python-utils
+    state: present
+  when:
+    - balancer_selinux_active | bool
+    - balancer_le_vhosts | length > 0
+
+# Without this boolean nginx is denied network connections to upstream
+# backends on unregistered ports and every proxied request fails with a
+# 502 on enforcing systems.
+- name: Check httpd_can_network_connect boolean
+  ansible.builtin.command:
+    cmd: getsebool httpd_can_network_connect
+  register: balancer_httpd_can_connect
+  failed_when: false
+  changed_when: false
+  when: balancer_selinux_active | bool
+
+- name: Allow nginx to connect to upstream backends
+  ansible.builtin.command:
+    cmd: setsebool -P httpd_can_network_connect 1
+  # Only runs when the boolean is not already on, so running it is always
+  # a change.
+  changed_when: true
+  when:
+    - balancer_selinux_active | bool
+    - balancer_httpd_can_connect.rc == 0
+    # getsebool prints "httpd_can_network_connect --> on"; the boolean
+    # name itself contains "on", so match the arrow.
+    - "'--> on' not in balancer_httpd_can_connect.stdout"
+
+- name: Check SELinux file context for ACME webroot
+  ansible.builtin.command:
+    cmd: /usr/sbin/semanage fcontext -l
+  register: balancer_semanage_fcontext
+  failed_when: false
+  changed_when: false
+  when:
+    - balancer_selinux_active | bool
+    - balancer_le_vhosts | length > 0
+
+# nginx runs as httpd_t and cannot read the webroot while it carries the
+# default var_lib_t label; label it httpd_sys_content_t persistently so
+# the label survives relabelling operations.
+- name: Label ACME webroot readable by nginx persistently
+  ansible.builtin.command:
+    cmd: >-
+      /usr/sbin/semanage fcontext -a -t httpd_sys_content_t
+      "{{ balancer_acme_webroot }}(/.*)?"
+  register: balancer_semanage_add
+  # Only runs when the fcontext entry is missing, so running it is always
+  # a change.
+  changed_when: true
+  when:
+    - balancer_selinux_active | bool
+    - balancer_le_vhosts | length > 0
+    - balancer_semanage_fcontext.rc == 0
+    # The fcontext entry is the literal string "/var/lib/acme(/.*)?", so a
+    # plain substring test finds it without regex escaping games.
+    - (balancer_acme_webroot ~ '(/.*)?') not in balancer_semanage_fcontext.stdout
+
+- name: Apply SELinux labels to ACME webroot
+  ansible.builtin.command:
+    cmd: restorecon -Rv {{ balancer_acme_webroot }}
+  # Only runs right after the fcontext entry was added, when the webroot
+  # is known to carry the wrong label.
+  changed_when: true
+  when:
+    - balancer_selinux_active | bool
+    - balancer_semanage_add is defined
+    - balancer_semanage_add is changed
 
 # service_facts deliberately enumerates only --type service, so renewal
 # timers are found by their unit-file paths instead.
@@ -151,23 +288,58 @@
   ansible.builtin.meta: flush_handlers
 
 # webroot authentication only: certbot must never edit the nginx
-# configuration this role manages (no --nginx installer).
-- name: Issue missing Let's Encrypt certificates
+# configuration this role manages (no --nginx installer). Issuance runs
+# for certificates that are missing or whose SANs no longer cover every
+# desired name (--expand). Failures are tolerated here so one failing
+# vhost cannot strand its siblings; they are reported after the final
+# configuration is in place.
+- name: Issue missing or incomplete Let's Encrypt certificates
   ansible.builtin.command:
-    cmd: >-
-      certbot certonly --webroot --webroot-path {{ balancer_acme_webroot }}
-      -d {{ item.name }} --agree-tos --email {{ balancer_letsencrypt_email }}
-      --non-interactive --keep-until-expiring{{ ' --staging' if balancer_letsencrypt_staging | bool else '' }}
+    argv: "{{ balancer_certbot_argv.split() }}"
+  vars:
+    balancer_certbot_argv: >-
+      {{ balancer_certbot_command }} certonly --webroot
+      --webroot-path {{ balancer_acme_webroot }}
+      {% for domain in [item.name] + (item.aliases | default([])) %}
+      -d {{ domain }}
+      {% endfor %}
+      --agree-tos --email {{ balancer_letsencrypt_email }}
+      --non-interactive --keep-until-expiring
+      {{ '--staging' if balancer_letsencrypt_staging | bool else '' }}
+      {{ '--expand' if balancer_cert_state.get(item.name) == 'incomplete' else '' }}
   loop: "{{ balancer_le_vhosts }}"
   loop_control:
     label: "{{ item.name }}"
-  # Only runs when the certificate is missing, in which case issuance is
-  # always a change.
+  register: balancer_issuance
+  ignore_errors: true
+  # Only runs when the certificate is missing or incomplete, in which
+  # case issuance is always a change.
   changed_when: true
-  when: not balancer_cert_exists.get(item.name, false)
+  when: balancer_cert_state.get(item.name, 'missing') != 'ok'
+
+- name: Collect failed certificate issuances
+  ansible.builtin.set_fact:
+    balancer_failed_issuances: >-
+      {{ balancer_issuance.results | default([])
+         | selectattr('failed') | map(attribute='item') | map(attribute='name') | list }}
 
 # Second pass: certificates issued above now exist, so their TLS server
 # blocks render. Nothing changes on later runs, keeping the role
 # idempotent.
 - name: Apply final configuration including TLS blocks
   ansible.builtin.include_tasks: configure.yml
+
+# Reload with the final configuration before failing on issuance errors,
+# so vhosts whose issuance succeeded serve TLS even when siblings failed.
+- name: Apply final configuration
+  ansible.builtin.meta: flush_handlers
+
+- name: Report certificate issuance failures
+  ansible.builtin.fail:
+    msg: >-
+      Let's Encrypt certificate issuance failed for:
+      {{ balancer_failed_issuances | join(', ') }}.
+      Their port-80 servers answer 503 until issuance succeeds; every
+      other vhost is fully configured. Re-run the role to retry, and
+      check that these names resolve to this host with port 80 reachable.
+  when: balancer_failed_issuances | length > 0

@@ -18,6 +18,57 @@
            | zip(balancer_cert_stats.results | map(attribute='stat') | map(attribute='exists'))
          ) }}
 
+# The SAN dump decides between 'ok' and 'incomplete': a certificate that
+# no longer covers every desired name (name + aliases) is reissued with
+# --expand rather than left in place.
+- name: Read subject alternative names of existing certificates
+  ansible.builtin.command:
+    cmd: >-
+      openssl x509 -in /etc/letsencrypt/live/{{ item.name }}/fullchain.pem
+      -noout -ext subjectAltName
+  loop: "{{ balancer_le_vhosts }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: balancer_cert_san_dump
+  changed_when: false
+  failed_when: false
+  when: balancer_cert_exists.get(item.name, false)
+
+- name: Initialise certificate SAN map
+  ansible.builtin.set_fact:
+    balancer_cert_sans: {}
+
+# openssl prints "DNS:name" entries comma-separated; certificates without
+# the extension print nothing on stdout and parse as an empty list.
+- name: Build certificate SAN map
+  ansible.builtin.set_fact:
+    balancer_cert_sans: >-
+      {{ balancer_cert_sans | combine({item.item.name: sans}) }}
+  loop: "{{ balancer_cert_san_dump.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+  vars:
+    sans: >-
+      {{ item.stdout.split('DNS:')[1:] | map('split', ',') | map('first') | map('trim') | list }}
+  when: not item.skipped | default(false)
+
+# States: missing (no certificate), incomplete (certificate exists but
+# does not cover every desired name) or ok. missing and incomplete both
+# trigger issuance; incomplete adds --expand.
+- name: Build per-vhost certificate state map
+  ansible.builtin.set_fact:
+    balancer_cert_state: >-
+      {{ balancer_cert_state | default({}) | combine({item.name: cert_state}) }}
+  loop: "{{ balancer_le_vhosts }}"
+  loop_control:
+    label: "{{ item.name }}"
+  vars:
+    desired_names: "{{ [item.name] + (item.aliases | default([])) }}"
+    cert_state: >-
+      {{ 'missing' if not balancer_cert_exists.get(item.name, false)
+         else ('incomplete' if desired_names | difference(balancer_cert_sans.get(item.name, [])) | length > 0
+               else 'ok') }}
+
 - name: Render vhost configurations
   ansible.builtin.template:
     src: vhost.conf.j2
@@ -28,6 +79,57 @@
   loop: "{{ balancer_vhosts }}"
   loop_control:
     label: "{{ item.name }}"
+  notify: Reload nginx
+
+- name: Render catch-all default server
+  ansible.builtin.template:
+    src: catchall.conf.j2
+    dest: /etc/nginx/conf.d/00-balancer-catchall.conf
+    owner: root
+    group: root
+    mode: "0644"
+  when: balancer_catchall | bool
+  notify: Reload nginx
+
+# With the catch-all disabled the file must not survive, even if a
+# previous run rendered it; the stale cleanup below would only remove it
+# while it still carries the marker.
+- name: Remove catch-all default server when disabled
+  ansible.builtin.file:
+    path: /etc/nginx/conf.d/00-balancer-catchall.conf
+    state: absent
+  when: not balancer_catchall | bool
+  notify: Reload nginx
+
+- name: Initialise active configuration file list
+  ansible.builtin.set_fact:
+    balancer_active_confs: >-
+      {{ ['/etc/nginx/conf.d/00-balancer-catchall.conf'] if balancer_catchall | bool else [] }}
+
+- name: Build list of configuration files that must be kept
+  ansible.builtin.set_fact:
+    balancer_active_confs: >-
+      {{ balancer_active_confs + ['/etc/nginx/conf.d/' + item.name + '.conf'] }}
+  loop: "{{ balancer_vhosts }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+# Only files carrying the role's marker line are ever deleted: foreign
+# configurations in conf.d are left alone.
+- name: Scan for role-managed configuration files
+  # noqa: command-instead-of-shell — the *.conf glob requires shell expansion.
+  ansible.builtin.shell: grep -l '^# holms.balancer managed' /etc/nginx/conf.d/*.conf
+  register: balancer_managed_scan
+  failed_when: false
+  changed_when: false
+
+- name: Remove stale role-managed vhost configurations
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: "{{ balancer_managed_scan.stdout_lines | default([]) | difference(balancer_active_confs) | list }}"
+  loop_control:
+    label: "{{ item }}"
   notify: Reload nginx
 
 # A broken configuration fails the run here, before the running nginx
