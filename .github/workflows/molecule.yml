@@ -104,3 +104,24 @@ jobs:
         run: molecule test
         env:
           MOLECULE_PLATFORM: "~molecule-(debian12|ubuntu2404|rockylinux9|rockylinux10)"
+
+  galaxy:
+    # Publish only from a green run of the whole matrix on the default
+    # branch; weekly cron and PR runs never publish. Galaxy re-scans the
+    # repo on every import and turns git tags into role versions.
+    needs: [lint, molecule, molecule-min-ansible]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install ansible-core
+        run: python -m pip install ansible-core
+
+      - name: Import role into Ansible Galaxy
+        run: ansible-galaxy role import --token "$GALAXY_API_KEY" holms ansible-balancer
+        env:
+          GALAXY_API_KEY: ${{ secrets.GALAXY_API_KEY }}
