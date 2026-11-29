@@ -38,6 +38,18 @@
   default kills idle WebSockets.
 - `balancer_certbot_command` (internal/testing): the certbot executable
   used for issuance.
+- TLS hardening, all rendered at server level: `server_tokens off`
+  (`balancer_server_tokens`, default off — hides the nginx version),
+  a Mozilla-intermediate TLS 1.2 cipher list with
+  `ssl_prefer_server_ciphers off` (`balancer_ssl_ciphers`, empty string
+  keeps the distro default), `ssl_session_tickets off`
+  (`balancer_ssl_session_tickets`, default off — nginx never rotates
+  ticket keys, undermining forward secrecy), and HSTS suffixes
+  `includeSubDomains`/`preload` (`balancer_hsts_include_subdomains`,
+  `balancer_hsts_preload`; the role asserts that preload implies HSTS
+  and includeSubDomains). With `balancer_hsts` enabled the
+  configuration scores A+ on SSL Labs; OCSP stapling is deliberately
+  absent because Let's Encrypt retired its OCSP service.
 - Input hardening: upstream entries are validated against
   `host[:port]`/`[v6]:port` shapes, aliases against the server-name
   alphabet, and vhost names must be unique. Server names must be unique

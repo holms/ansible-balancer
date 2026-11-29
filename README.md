@@ -142,12 +142,24 @@ balancer_vhosts:
 | `balancer_vhosts` | `[]` | Virtual hosts, see above. |
 | `balancer_letsencrypt_email` | `""` | Contact address for Let's Encrypt. Required when any vhost uses `cert: letsencrypt` — the role asserts this. |
 | `balancer_letsencrypt_staging` | `false` | Issue against the Let's Encrypt staging CA (untrusted certificates, no rate limits) — for testing. |
-| `balancer_hsts` | `false` | Add `Strict-Transport-Security` to TLS server blocks. |
+| `balancer_hsts` | `false` | Add `Strict-Transport-Security` (`max-age=63072000`, two years) to TLS server blocks. |
+| `balancer_hsts_include_subdomains` | `false` | Append `includeSubDomains` to the HSTS header. |
+| `balancer_hsts_preload` | `false` | Append `preload` — the mark browser preload lists require. Hard to undo (removal takes months); requires `balancer_hsts` and `balancer_hsts_include_subdomains`, which the role asserts. |
+| `balancer_server_tokens` | `false` | `false` renders `server_tokens off` in every server block, hiding the nginx version in the `Server` header and error pages. `true` renders nothing. |
+| `balancer_ssl_ciphers` | Mozilla intermediate list | TLS 1.2 cipher list — ECDHE key exchange and AEAD ciphers only; also renders `ssl_prefer_server_ciphers off`. TLS 1.3 suites are not configurable through `ssl_ciphers`. `""` renders neither directive, keeping the distro default. |
+| `balancer_ssl_session_tickets` | `false` | `false` renders `ssl_session_tickets off` — a long-running nginx never rotates the ticket key, undermining forward secrecy. `true` renders nothing. |
 | `balancer_acme_webroot` | `/var/lib/acme` | Directory certbot writes ACME challenges to. |
 | `balancer_ipv6` | `true` | Listen on `[::]:80`/`[::]:443` in addition to IPv4. Disable on hosts whose kernel has IPv6 disabled, where binding `[::]` fails. |
 | `balancer_upstream_keepalive` | `32` | Keepalive connections to upstreams. Enables HTTP/1.1 proxying with the `Connection` header cleared, which is what makes it effective. `0` disables. |
 | `balancer_catchall` | `true` | Render a default server: port 80 answers 444 (connection closed, no response) for unmatched Host headers, port 443 rejects the TLS handshake for unmatched SNI (`ssl_reject_handshake`). Exactly one `default_server` may exist per socket — disable this if another tool defines one. |
 | `balancer_certbot_command` | `certbot` | certbot executable used for issuance. Internal/testing escape hatch. |
+
+All of these directives render at *server* level, never at http level —
+the stock `nginx.conf` belongs to the distro, and a duplicate http-level
+directive would fail `nginx -t`. With `balancer_hsts: true` the
+configuration scores **A+** on SSL Labs. OCSP stapling is deliberately
+absent: Let's Encrypt has retired its OCSP service, so
+`ssl_stapling`/`ssl_stapling_verify` would gain nothing.
 
 ## What the generated configuration looks like
 
@@ -167,6 +179,7 @@ server {
     listen 80;
     listen [::]:80;
     server_name app.example.com;
+    server_tokens off;
 
     # ACME challenges must be served, not redirected, or issuance breaks.
     location /.well-known/acme-challenge/ {
@@ -189,6 +202,10 @@ server {
     ssl_protocols TLSv1.2 TLSv1.3;
     ssl_session_cache shared:SSL:10m;
     ssl_session_timeout 1d;
+    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
+    ssl_prefer_server_ciphers off;
+    ssl_session_tickets off;
+    server_tokens off;
 
     location / {
         proxy_pass http://app.example.com;

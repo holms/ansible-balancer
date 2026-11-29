@@ -28,6 +28,20 @@
     label: "{{ item.name | default('UNNAMED') }}"
   when: balancer_vhosts | length > 0
 
+# Preload lists only accept domains whose HSTS header carries
+# includeSubDomains, and the header only exists when HSTS is on.
+- name: Validate HSTS preload prerequisites
+  ansible.builtin.assert:
+    that:
+      - not balancer_hsts_preload | bool or
+        (balancer_hsts | bool and balancer_hsts_include_subdomains | bool)
+    fail_msg: >-
+      balancer_hsts_preload requires balancer_hsts and
+      balancer_hsts_include_subdomains: browser preload lists only
+      accept domains whose Strict-Transport-Security header carries
+      includeSubDomains, and no header is rendered at all while
+      balancer_hsts is off.
+
 - name: Validate vhost names are unique
   ansible.builtin.assert:
     that:

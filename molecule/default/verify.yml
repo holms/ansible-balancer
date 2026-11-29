@@ -136,6 +136,82 @@
           new={{ new_https.stdout }} grow={{ grow_https.stdout }}
           redirect={{ redirect_code.stdout }} acme={{ acme_probe.stdout }}
 
+    # TLS hardening probes. The proxied responses carry the upstream
+    # backend's own Server header, so nginx-generated responses are
+    # needed to observe server_tokens: the port-80 redirect and a 414
+    # for a deliberately oversized request URI on the TLS vhost.
+    - name: Read Server header of the port-80 redirect
+      ansible.builtin.shell: |  # noqa: command-instead-of-module risky-shell-pipe — curl -D plus grep extracts the one header
+        curl -s -o /dev/null -D - -H 'Host: app.example.com' http://127.0.0.1/ | grep -i '^server:'
+      register: http_server_header
+      failed_when: false
+      changed_when: false
+
+    - name: Read Server header of a TLS vhost 414 response
+      ansible.builtin.shell: |  # noqa: command-instead-of-module risky-shell-pipe — curl -D plus grep extracts the one header
+        curl -sk -o /dev/null -D - --resolve app.example.com:443:127.0.0.1 "https://app.example.com/{{ 'a' * 9000 }}" | grep -i '^server:'
+      register: https_server_header
+      failed_when: false
+      changed_when: false
+
+    - name: Read HSTS header of a TLS vhost response
+      ansible.builtin.command:  # noqa: command-instead-of-module — curl required for --resolve/-I header probing
+        cmd: curl -skI --resolve app.example.com:443:127.0.0.1 https://app.example.com/
+      register: hsts_response
+      changed_when: false
+
+    # RSA keys throughout, so the ECDHE-RSA suite must work; AES128-SHA
+    # is neither PFS (no ECDHE) nor AEAD and must be rejected.
+    - name: TLS 1.2 handshake with a forbidden cipher
+      ansible.builtin.command:
+        cmd: >-
+          openssl s_client -connect 127.0.0.1:443 -servername app.example.com
+          -tls1_2 -cipher AES128-SHA
+        stdin: ""
+      register: tls_weak_cipher
+      failed_when: false
+      changed_when: false
+
+    - name: TLS 1.2 handshake with an allowed cipher
+      ansible.builtin.command:
+        cmd: >-
+          openssl s_client -connect 127.0.0.1:443 -servername app.example.com
+          -tls1_2 -cipher ECDHE-RSA-AES128-GCM-SHA256
+        stdin: ""
+      register: tls_strong_cipher
+      changed_when: false
+
+    # -tls1_2 pins the check to the TLS 1.2 ticket mechanism: TLS 1.3
+    # tickets arrive post-handshake and are reported differently. With
+    # ssl_session_tickets off, s_client prints no "TLS session ticket"
+    # block in its session summary.
+    - name: TLS 1.2 session ticket probe
+      ansible.builtin.command:
+        cmd: >-
+          openssl s_client -connect 127.0.0.1:443 -servername app.example.com
+          -tls1_2
+        stdin: ""
+      register: tls_session_ticket
+      changed_when: false
+
+    - name: Verify TLS hardening behaviour
+      ansible.builtin.assert:
+        that:
+          - "http_server_header.stdout is match('(?i)^server: nginx\r?$')"
+          - "https_server_header.stdout is match('(?i)^server: nginx\r?$')"
+          - "hsts_response.stdout is search('(?im)^strict-transport-security: max-age=63072000; includeSubDomains\r?$')"
+          - "(tls_weak_cipher.stdout + tls_weak_cipher.stderr) is not search('Cipher is AES128-SHA')"
+          - "tls_weak_cipher.rc != 0 or (tls_weak_cipher.stdout + tls_weak_cipher.stderr) is search('Cipher is \\(NONE\\)')"
+          - "tls_strong_cipher.stdout is search('Cipher is ECDHE-RSA-AES128-GCM-SHA256')"
+          - "tls_session_ticket.stdout is not search('TLS session ticket')"
+        fail_msg: >-
+          TLS hardening wrong: http_server={{ http_server_header.stdout }}
+          https_server={{ https_server_header.stdout }}
+          hsts={{ hsts_response.stdout }}
+          weak_rc={{ tls_weak_cipher.rc }} weak={{ tls_weak_cipher.stdout }}{{ tls_weak_cipher.stderr }}
+          strong={{ tls_strong_cipher.stdout }}
+          ticket={{ tls_session_ticket.stdout }}
+
     - name: Verify certificate issuance states
       ansible.builtin.assert:
         that:
@@ -173,7 +249,11 @@
           - vhost_confs.results[2].content | b64decode is search('ssl_certificate /etc/ssl-mock/manual\\.crt;')
           - vhost_confs.results[3].content | b64decode is not search('ssl_certificate')
           - vhost_confs.results[3].content | b64decode is not search('return 301')
-          - vhost_confs.results[0].content | b64decode is not search('Strict-Transport-Security')
+          - vhost_confs.results[0].content | b64decode is search('server_tokens off;')
+          - vhost_confs.results[0].content | b64decode is search('ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256')
+          - vhost_confs.results[0].content | b64decode is search('ssl_prefer_server_ciphers off;')
+          - vhost_confs.results[0].content | b64decode is search('ssl_session_tickets off;')
+          - vhost_confs.results[0].content | b64decode is search('add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;')
         fail_msg: "Rendered configuration is wrong:\n{{ vhost_confs.results[0].content | b64decode }}"
 
     - name: Verify catch-all configuration

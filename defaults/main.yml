@@ -21,6 +21,29 @@ balancer_letsencrypt_staging: false
 # Add a Strict-Transport-Security header to TLS server blocks.
 balancer_hsts: false
 
+# Append includeSubDomains to the HSTS header (requires balancer_hsts).
+balancer_hsts_include_subdomains: false
+
+# Append preload to the HSTS header, the mark browsers require for their
+# built-in HSTS preload lists. Hard to undo — removal from the lists
+# takes months — and requires balancer_hsts_include_subdomains; the role
+# asserts both prerequisites.
+balancer_hsts_preload: false
+
+# Hide the nginx version in the Server header and error pages. When
+# true, no server_tokens directive is rendered (nginx default).
+balancer_server_tokens: false
+
+# TLS 1.2 cipher list (Mozilla intermediate: ECDHE key exchange and AEAD
+# ciphers only). TLS 1.3 suites are not configurable through
+# ssl_ciphers. An empty string renders no directive, keeping the distro
+# default.
+balancer_ssl_ciphers: "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305"  # noqa: yaml[line-length]
+
+# TLS session tickets. A long-running nginx never rotates the ticket
+# key, undermining forward secrecy, so tickets are off by default.
+balancer_ssl_session_tickets: false
+
 # Directory certbot writes ACME challenges to; the port-80 vhost of every
 # cert=letsencrypt host serves /.well-known/acme-challenge/ from here.
 balancer_acme_webroot: /var/lib/acme

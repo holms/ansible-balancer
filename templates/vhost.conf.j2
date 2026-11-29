@@ -25,6 +25,9 @@ server {
     listen [::]:80;
 {% endif %}
     server_name {{ server_names | join(' ') }};
+{% if not balancer_server_tokens | bool %}
+    server_tokens off;
+{% endif %}
 {% if cert_mode == 'none' %}
 
     access_log /var/log/nginx/{{ item.name }}.access.log;
@@ -102,9 +105,19 @@ server {
     ssl_protocols TLSv1.2 TLSv1.3;
     ssl_session_cache shared:SSL:10m;
     ssl_session_timeout 1d;
+{% if balancer_ssl_ciphers | length > 0 %}
+    ssl_ciphers {{ balancer_ssl_ciphers }};
+    ssl_prefer_server_ciphers off;
+{% endif %}
+{% if not balancer_ssl_session_tickets | bool %}
+    ssl_session_tickets off;
+{% endif %}
+{% if not balancer_server_tokens | bool %}
+    server_tokens off;
+{% endif %}
 {% if balancer_hsts | bool %}
 
-    add_header Strict-Transport-Security "max-age=63072000" always;
+    add_header Strict-Transport-Security "max-age=63072000{{ '; includeSubDomains' if balancer_hsts_include_subdomains | bool }}{{ '; preload' if balancer_hsts_preload | bool }}" always;
 {% endif %}
 
     location / {

@@ -1,5 +1,7 @@
 ---
 balancer_letsencrypt_email: ci@example.com
+balancer_hsts: true
+balancer_hsts_include_subdomains: true
 # Point issuance at the fake certbot; the shim exercises the real ACME
 # plumbing through nginx before materializing self-signed certificates.
 balancer_certbot_command: /opt/certbot-shim/certbot
